@@ -10,6 +10,7 @@ import numpy as np
 import torch
 from hidten.hmm import HMMConfig as HidtenHMMConfig
 from hidten.prior import Prior
+from hidten.torch.temperature import is_tempered
 from hidten.torch.transitioner import (T_shapelike, T_TorchTensor,
                                        TorchTransitioner, TransitionerState,
                                        TransitionMode, shared_tensor)
@@ -391,7 +392,14 @@ class TorchPHMMTransitioner(TorchTransitioner):
         transition_delta: T_TorchTensor | None = None,
         mode: TransitionMode = TransitionMode.SUM,
         use_padding: bool = True,  # not used
+        temperature: T_TorchTensor | float = 1.0,
     ) -> tuple[T_TorchTensor, TransitionerState]:
+        # hidten passes its temperature argument down to every launch.
+        # learnMSA never tempers; only the untempered default is supported.
+        if is_tempered(temperature):
+            raise NotImplementedError(
+                "TorchPHMMTransitioner does not support a temperature."
+            )
         # The HMM may pass use_padding=True, but this transitioner already
         # manages the terminal/padding semantics explicitly.
         # Keep the folded matrix/start dimensions at Q (no extra padding
