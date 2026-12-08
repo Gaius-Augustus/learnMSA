@@ -60,6 +60,8 @@ def run_main() -> None:
         config.input_output.verbose,
         config.advanced.one_dnn_opts,
     )
+    # Memory budget of the adaptive batch sizes when no GPU is used.
+    util.set_cpu_memory(args.cpu_memory)
 
     # --backend may be "auto", so this can only be checked once setup_devices
     # has resolved which framework is actually in use.

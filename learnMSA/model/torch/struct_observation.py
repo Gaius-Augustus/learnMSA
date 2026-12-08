@@ -38,9 +38,8 @@ class StructLogitObservationLayer(torch.nn.Module):
 
     def forward(self, z: torch.Tensor) -> torch.Tensor:
         z = z.to(torch.float32)
-        # z = logit of P(true letter | predicted letter)
-        # pi = P(true letter)
-        # compute P(predicted letter | true letter) with Bayes
+        # z_t = logit of P(3Di at position t | protein)
+        # method returns a rescaled P(protein | 3Di at position t)
         log_post = torch.log_softmax(z / self.temperature, dim=-1)
         score = log_post - self.log_prior
         return (score - score.amax(-1, keepdim=True)).exp()

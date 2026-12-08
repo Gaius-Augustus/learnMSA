@@ -50,6 +50,18 @@ differ slighly in their initialization, length (number of match states) and
 
     Default: adaptive.
 
+``--cpu_memory`` *GB*
+    Memory budget in GB that the adaptive batch sizes of training and decoding
+    are fitted into when learnMSA runs without a GPU (e.g. with ``-d -1``).
+    Free RAM still bounds it. Raise it on machines with plenty of RAM for
+    somewhat faster runs; lower it if a job is killed for exceeding its memory
+    limit. Has no effect when a GPU is used. ``--batch`` and
+    ``--tokens_per_batch`` override it for training, but not for decoding.
+    When learnMSA is used as a library, set the budget for the process with
+    ``learnMSA.run.util.set_cpu_memory(GB)`` before calling ``align``.
+
+    Default: 8.
+
 ``--learning_rate`` *FLOAT*
     The learning rate used during gradient descent.
 

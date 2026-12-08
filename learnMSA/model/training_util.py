@@ -1,7 +1,8 @@
 import os
 import numpy as np
 
-from learnMSA.run.util import get_batch_multiplicator, get_avail_memory_bytes
+from learnMSA.run.util import (get_avail_memory_bytes, get_batch_multiplicator,
+                              get_cpu_memory_bytes, get_num_gpus)
 
 MAX_BATCH_SIZE = 1_024
 MAX_TOKENS_PER_BATCH = 700_000
@@ -67,25 +68,60 @@ IMPL_FACTORS: dict[str, dict[str, float]] = {
 }
 
 
+#: Implementation factors for runs without a GPU, per backend. They hold only
+#: the keys whose CPU cost differs from the GPU one; every other key falls back
+#: to IMPL_FACTORS (see get_impl_factors). Only the amino acid workloads are
+#: calibrated: the protein language model is not meant to run on a CPU.
+#:
+#: Measured as peak resident set size with
+#: ``util/calibrate_impl_factor.py --device cpu`` (eager, 4 models, shapes
+#: that the 8 GB default budget limits), see
+#: util/impl_factor_calibration_cpu_torch.json. The values are the maxima over
+#: the shapes, rounded up.
+CPU_IMPL_FACTORS: dict[str, dict[str, float]] = {
+    "pytorch": {
+        "train": 19.0,                                  # 18.47
+        "inference": 15.0,                              # 14.31
+        "viterbi": 10.0,                                # 9.06
+        "posterior": 15.0,                              # 14.31
+        "loglik": 7.0,                                  # 6.15
+    },
+}
+
+#: Resident memory a CPU run holds regardless of the batch size: the
+#: interpreter, the framework, the model and the data. Measured as the
+#: intercept of peak RSS over the batch size by
+#: ``util/calibrate_impl_factor.py --device cpu``: 0.7-1.4 GiB.
+CPU_FIXED_OVERHEAD_BYTES: float = 1.5 * 1024 ** 3
+
+
 #: Inference modes that are not calibrated in their own right, and the
 #: calibrated mode whose cost they share. MEA computes state posteriors and
 #: then decodes them, so it is a posterior workload plus a decoding tail.
 MODE_FALLBACK: dict[str, str] = {"mea": "posterior"}
 
 
-def get_impl_factors(backend_name: str) -> dict[str, float]:
+def get_impl_factors(
+    backend_name: str, cpu: bool = False
+) -> dict[str, float]:
     """
     Returns the implementation factors of a backend.
 
     Args:
         backend_name: One of the names in IMPL_FACTORS, i.e. "tensorflow" or
             "pytorch".
+        cpu: Whether the run has no GPU. The CPU factors of the backend, if
+            any, then replace the GPU ones key by key.
 
     Returns:
         The factor dictionary of that backend. Falls back to the TensorFlow
         factors for an unknown backend.
     """
-    return IMPL_FACTORS.get(backend_name, IMPL_FACTORS["tensorflow"])
+    factors = IMPL_FACTORS.get(backend_name, IMPL_FACTORS["tensorflow"])
+    cpu_factors = CPU_IMPL_FACTORS.get(backend_name) if cpu else None
+    if not cpu_factors:
+        return factors
+    return {**factors, **cpu_factors}
 
 
 def get_initial_model_lengths(
@@ -191,15 +227,26 @@ def get_adaptive_batch_size(
             avoid OOM from edge cases.
         data_type_size: (int) The size of the data type in bytes
             (e.g., 4 for float32).
+
+    Without a GPU, the batch size is fitted into the smaller of the CPU
+    memory budget (``learnMSA.run.util.set_cpu_memory``, ``--cpu_memory``)
+    and the free RAM, less CPU_FIXED_OVERHEAD_BYTES.
     """
-    # dampen the true available VRAM to avoid too aggressive scaling
-    # on large GPUS
-    mem_avail = get_avail_memory_bytes()
-    REFERENCE_MEM = 20 * 1024**3
-    scale = mem_avail / REFERENCE_MEM
-    if scale > 1:
-        scale = scale ** MEMORY_DAMP
-    mem_avail = REFERENCE_MEM * scale
+    if get_num_gpus() == 0:
+        # Without a GPU, free RAM says little about what a run may take (a
+        # cluster node can have terabytes free outside the job's limit), so
+        # the user's budget bounds it. No damping: that is for large GPUs.
+        mem_avail = min(get_avail_memory_bytes(), get_cpu_memory_bytes())
+        mem_avail = max(mem_avail - CPU_FIXED_OVERHEAD_BYTES, 0.0)
+    else:
+        # dampen the true available VRAM to avoid too aggressive scaling
+        # on large GPUS
+        mem_avail = get_avail_memory_bytes()
+        REFERENCE_MEM = 20 * 1024**3
+        scale = mem_avail / REFERENCE_MEM
+        if scale > 1:
+            scale = scale ** MEMORY_DAMP
+        mem_avail = REFERENCE_MEM * scale
     # large model numbers can cause OOM if not damped
     num_model_factor = num_model if num_model <= 4 else num_model ** 1.1
     denominator = num_model_factor * float(model_len) * float(seq_len)

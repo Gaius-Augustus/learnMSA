@@ -23,6 +23,14 @@ if TYPE_CHECKING:
 
 DEFAULT_FALLBACK_MEMORY_MB = 4096
 
+#: Default memory budget in GB for the adaptive batch sizes of a run without
+#: a GPU (``--cpu_memory``).
+DEFAULT_CPU_MEMORY_GB = 8.0
+
+# The CPU memory budget in bytes, process-wide like CUDA_VISIBLE_DEVICES.
+# Set it with set_cpu_memory before learnMSA.align.align is called.
+_cpu_memory_bytes: float = DEFAULT_CPU_MEMORY_GB * 1e9
+
 
 def get_version() -> str:
     """
@@ -108,6 +116,34 @@ def _setup_tensorflow_env(one_dnn_opts: bool) -> None:
     os.environ.setdefault("TF_CPP_MIN_VLOG_LEVEL", "3")
     os.environ.setdefault("GLOG_minloglevel", "3")
     os.environ.setdefault("ABSL_MIN_LOG_LEVEL", "3")
+
+
+def set_cpu_memory(gigabytes: float) -> None:
+    """Sets the memory budget of runs without a GPU.
+
+    Without a GPU, the adaptive batch sizes of training and decoding are
+    fitted into the smaller of this budget and the free RAM. The setting is
+    global to the process and has no effect when a GPU is visible. The
+    command line sets it from ``--cpu_memory``; library users call this
+    before :func:`learnMSA.align.align`.
+
+    Args:
+        gigabytes: The budget in GB (10^9 bytes). Must be positive.
+    """
+    global _cpu_memory_bytes
+    if not gigabytes > 0:
+        raise ValueError(
+            f"The CPU memory budget must be positive, got {gigabytes} GB."
+        )
+    _cpu_memory_bytes = float(gigabytes) * 1e9
+
+
+def get_cpu_memory_bytes() -> float:
+    """Returns the memory budget of runs without a GPU in bytes.
+
+    See :func:`set_cpu_memory`.
+    """
+    return _cpu_memory_bytes
 
 
 def get_num_gpus() -> int:

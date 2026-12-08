@@ -42,3 +42,18 @@ def test_large_values():
     assert args.length_init == [10, 20, 30], f"Expected [10, 20, 30], got {args.length_init}"
     print(f"  ✓ Large values: {args.length_init}")
 
+
+
+def test_cpu_memory():
+    """--cpu_memory defaults to the util constant and must be positive."""
+    import pytest
+    from learnMSA.run.util import DEFAULT_CPU_MEMORY_GB
+
+    base = ['learnMSA', '-i', 'input.fasta', '-o', 'output.a2m']
+    parser = parse_args("test")
+    assert parser.parse_args(base[1:]).cpu_memory == DEFAULT_CPU_MEMORY_GB
+    args = parser.parse_args(base[1:] + ['--cpu_memory', '16'])
+    assert args.cpu_memory == 16.0
+    for bad in ('0', '-2', 'lots'):
+        with pytest.raises(SystemExit):
+            parser.parse_args(base[1:] + ['--cpu_memory', bad])

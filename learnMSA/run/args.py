@@ -8,6 +8,17 @@ from learnMSA import Configuration
 _SIZE_UNITS_MB = {"K": 1 / 1024, "M": 1.0, "G": 1024.0, "T": 1024.0 ** 2}
 
 
+def _parse_positive_float(value: str) -> float:
+    """Parse a strictly positive float."""
+    try:
+        x = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid number '{value}'")
+    if not x > 0:
+        raise argparse.ArgumentTypeError(f"must be positive, got '{value}'")
+    return x
+
+
 def _parse_megabytes(value: str) -> float:
     """Parse a size in megabytes. Accepts a plain number (MB) or a number
     with a unit suffix like 500M, 800MB or 1.5G."""
@@ -270,6 +281,16 @@ def parse_args(
         type=int,
         default=tr.tokens_per_batch,
         help="Number of tokens per batch for training. Default: adaptive."
+    )
+    train_group.add_argument(
+        "--cpu_memory",
+        dest="cpu_memory",
+        type=_parse_positive_float,
+        default=util.DEFAULT_CPU_MEMORY_GB,
+        help="Memory budget in GB for the adaptive batch sizes of training "\
+            "and decoding when running without a GPU. Raise it for speed on "\
+            "machines with more RAM. Ignored with a GPU. "\
+            "(default: %(default)s)"
     )
     train_group.add_argument(
         "--learning_rate",

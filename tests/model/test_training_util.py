@@ -1,7 +1,10 @@
 import pytest
 
+import learnMSA.run.util as run_util
 from learnMSA.model import training_util
 from learnMSA.model.training_util import (
+    CPU_FIXED_OVERHEAD_BYTES,
+    CPU_IMPL_FACTORS,
     IMPL_FACTORS,
     MODE_FALLBACK,
     MAX_BATCH_SIZE,
@@ -22,9 +25,17 @@ FACTOR = 26.0
 
 @pytest.fixture(autouse=True)
 def fixed_memory(monkeypatch):
-    """Pin the device memory so the tests do not depend on the host GPU."""
+    """Pin the device so the tests do not depend on the host GPU.
+
+    One GPU with 20 GiB unless a test says otherwise; the CPU budget is reset
+    to its default after every test.
+    """
     monkeypatch.setattr(
         training_util, "get_avail_memory_bytes", lambda: 20 * 1024 ** 3
+    )
+    monkeypatch.setattr(training_util, "get_num_gpus", lambda: 1)
+    monkeypatch.setattr(
+        run_util, "_cpu_memory_bytes", run_util.get_cpu_memory_bytes()
     )
 
 
@@ -121,13 +132,14 @@ def _mode_keys(factors, prefix):
 
 
 @pytest.mark.parametrize("backend", sorted(IMPL_FACTORS))
-def test_impl_factors_are_complete_and_positive(backend):
+@pytest.mark.parametrize("cpu", [False, True])
+def test_impl_factors_are_complete_and_positive(backend, cpu):
     """Every configuration needs train and the inference fallback at minimum.
 
     Per-mode keys are optional: a mode without one falls back to "inference",
     so the table may ship only the modes that were worth separating.
     """
-    factors = get_impl_factors(backend)
+    factors = get_impl_factors(backend, cpu=cpu)
     required = {
         _key(prefix, workload)
         for prefix in CONFIGURATIONS
@@ -144,7 +156,8 @@ def test_impl_factors_are_complete_and_positive(backend):
 
 @pytest.mark.parametrize("backend", sorted(IMPL_FACTORS))
 @pytest.mark.parametrize("prefix", CONFIGURATIONS)
-def test_inference_never_costs_more_than_training(backend, prefix):
+@pytest.mark.parametrize("cpu", [False, True])
+def test_inference_never_costs_more_than_training(backend, cpu, prefix):
     """Inference holds no gradients, so it must not ask for *more* memory.
 
     Equality is permitted, and the pytorch posterior actually reaches it. Since
@@ -153,7 +166,7 @@ def test_inference_never_costs_more_than_training(backend, prefix):
     both the forward and the backward sweep -- so the two are within 0.1% of
     each other on the amino acid track and round to the same integer.
     """
-    factors = get_impl_factors(backend)
+    factors = get_impl_factors(backend, cpu=cpu)
     train = factors[_key(prefix, "train")]
     for mode in ("inference", "viterbi", "posterior", "loglik"):
         if _key(prefix, mode) in factors:
@@ -162,13 +175,14 @@ def test_inference_never_costs_more_than_training(backend, prefix):
 
 @pytest.mark.parametrize("backend", sorted(IMPL_FACTORS))
 @pytest.mark.parametrize("prefix", CONFIGURATIONS)
-def test_inference_fallback_covers_every_shipped_mode(backend, prefix):
+@pytest.mark.parametrize("cpu", [False, True])
+def test_inference_fallback_covers_every_shipped_mode(backend, cpu, prefix):
     """"inference" is what an uncalibrated mode falls back to.
 
     It has to be at least as expensive as every mode that was calibrated, or
     the fallback would hand out a batch size that does not fit.
     """
-    factors = get_impl_factors(backend)
+    factors = get_impl_factors(backend, cpu=cpu)
     fallback = factors[_key(prefix, "inference")]
     for measured in _mode_keys(factors, prefix):
         assert measured <= fallback
@@ -237,6 +251,8 @@ def _context(**config_kwargs):
 @pytest.fixture
 def fake_factors(monkeypatch):
     monkeypatch.setattr(training_util, "IMPL_FACTORS", FAKE_FACTORS)
+    # Keep the lookup independent of whether the test host has a GPU.
+    monkeypatch.setattr(training_util, "CPU_IMPL_FACTORS", {})
     monkeypatch.setattr("learnMSA.backend.get_backend", lambda: "pytorch")
 
 
@@ -269,6 +285,7 @@ def test_impl_factor_falls_back_twice_when_the_borrowed_key_is_absent(
     del table["pytorch"]["posterior"]
     table["tensorflow"] = table["pytorch"]
     monkeypatch.setattr(training_util, "IMPL_FACTORS", table)
+    monkeypatch.setattr(training_util, "CPU_IMPL_FACTORS", {})
     monkeypatch.setattr("learnMSA.backend.get_backend", lambda: "pytorch")
     assert _context()._get_impl_factor("mea") == 14.0
 
@@ -287,3 +304,118 @@ def test_impl_factor_still_selects_by_input_track(fake_factors):
         language_model={"use_language_model": True},
     )
     assert both._get_impl_factor("loglik") == 45.0
+
+
+# ---------------------------------------------------------------------------
+# Runs without a GPU: the --cpu_memory budget and the CPU factors.
+# ---------------------------------------------------------------------------
+
+GIB = 1024 ** 3
+
+
+def _set_num_gpus(monkeypatch, n):
+    monkeypatch.setattr(training_util, "get_num_gpus", lambda: n)
+
+
+def _expected(mem_bytes, model_len=MODEL_LEN, seq_len=SEQ_LEN):
+    """The undamped formula, which is what a CPU budget uses."""
+    denominator = NUM_MODEL * model_len * seq_len * FACTOR * 4
+    return int(0.8 * mem_bytes // denominator)
+
+
+def _set_budget(num_bytes):
+    run_util.set_cpu_memory(num_bytes / 1e9)
+
+
+def test_cpu_budget_defaults_to_8_gb():
+    assert run_util.get_cpu_memory_bytes() == 8e9
+    assert run_util.DEFAULT_CPU_MEMORY_GB == 8.0
+
+
+@pytest.mark.parametrize("gigabytes", [0, -1.0])
+def test_cpu_budget_must_be_positive(gigabytes):
+    with pytest.raises(ValueError):
+        run_util.set_cpu_memory(gigabytes)
+    assert run_util.get_cpu_memory_bytes() == 8e9
+
+
+def test_cpu_budget_sets_the_batch_size(monkeypatch):
+    _set_num_gpus(monkeypatch, 0)
+    budget = 8 * GIB
+    _set_budget(budget)
+    assert batch_size() == _expected(budget - CPU_FIXED_OVERHEAD_BYTES)
+
+
+def test_cpu_default_budget_sets_the_batch_size(monkeypatch):
+    _set_num_gpus(monkeypatch, 0)
+    assert batch_size() == _expected(8e9 - CPU_FIXED_OVERHEAD_BYTES)
+
+
+def test_cpu_budget_is_bounded_by_free_ram(monkeypatch):
+    _set_num_gpus(monkeypatch, 0)
+    monkeypatch.setattr(
+        training_util, "get_avail_memory_bytes", lambda: 4 * GIB
+    )
+    _set_budget(64 * GIB)
+    assert batch_size() == _expected(4 * GIB - CPU_FIXED_OVERHEAD_BYTES)
+
+
+def test_cpu_budget_scales_linearly(monkeypatch):
+    """No damping below or above the 20 GiB reference."""
+    _set_num_gpus(monkeypatch, 0)
+    monkeypatch.setattr(
+        training_util, "get_avail_memory_bytes", lambda: 1024 * GIB
+    )
+    # A heavy factor keeps both below MAX_BATCH_SIZE and the token cap.
+    _set_budget(CPU_FIXED_OVERHEAD_BYTES + 20 * GIB)
+    small = batch_size(impl_factor=8 * FACTOR)
+    _set_budget(CPU_FIXED_OVERHEAD_BYTES + 80 * GIB)
+    large = batch_size(impl_factor=8 * FACTOR)
+    assert large == pytest.approx(4 * small, rel=0.02)
+
+
+def test_cpu_budget_below_the_overhead_still_gives_one(monkeypatch):
+    _set_num_gpus(monkeypatch, 0)
+    _set_budget(1.0)
+    assert batch_size() == 1
+
+
+def test_cpu_budget_is_ignored_with_a_gpu():
+    """The GPU path must not change."""
+    on_gpu = batch_size()
+    _set_budget(1.0)
+    assert batch_size() == on_gpu
+    _set_budget(1e15)
+    assert batch_size() == on_gpu
+
+
+def test_cpu_factors_override_key_by_key(monkeypatch):
+    monkeypatch.setattr(
+        training_util, "CPU_IMPL_FACTORS", {"pytorch": {"train": 99.0}}
+    )
+    cpu = get_impl_factors("pytorch", cpu=True)
+    assert cpu["train"] == 99.0
+    assert cpu["viterbi"] == IMPL_FACTORS["pytorch"]["viterbi"]
+    assert get_impl_factors("pytorch", cpu=False) is IMPL_FACTORS["pytorch"]
+    assert get_impl_factors("tensorflow", cpu=True) is \
+        IMPL_FACTORS["tensorflow"]
+
+
+def test_cpu_factors_cover_only_the_amino_acid_track():
+    """The pLM is not meant to run on a CPU, so it keeps the GPU factors."""
+    for factors in CPU_IMPL_FACTORS.values():
+        assert all(key in WORKLOADS for key in factors)
+
+
+def test_impl_factor_uses_the_cpu_table_without_a_gpu(monkeypatch):
+    monkeypatch.setattr(training_util, "IMPL_FACTORS", FAKE_FACTORS)
+    monkeypatch.setattr(
+        training_util, "CPU_IMPL_FACTORS", {"pytorch": {"viterbi": 7.0}}
+    )
+    monkeypatch.setattr("learnMSA.backend.get_backend", lambda: "pytorch")
+    monkeypatch.setattr("learnMSA.run.util.get_num_gpus", lambda: 0)
+    context = _context()
+    assert context._get_impl_factor("viterbi") == 7.0
+    assert context._get_impl_factor("train") == 30.0
+    monkeypatch.setattr("learnMSA.run.util.get_num_gpus", lambda: 1)
+    assert context._get_impl_factor("viterbi") == 11.0

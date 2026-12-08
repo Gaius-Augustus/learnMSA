@@ -469,10 +469,13 @@ class LearnMSAContext:
             The implementation factor to pass to
             :func:`~learnMSA.model.training_util.get_adaptive_batch_size`.
         """
-        # The factors are backend-specific.
+        # The factors are backend-specific, and differ between GPU and CPU.
         from learnMSA.backend import get_backend
+        from learnMSA.run.util import get_num_gpus
 
-        factors = training_util.get_impl_factors(get_backend())
+        factors = training_util.get_impl_factors(
+            get_backend(), cpu=get_num_gpus() == 0
+        )
 
         use_lm = self.config.language_model.use_language_model
         use_struct = self.config.structure.use_structure

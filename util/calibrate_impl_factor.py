@@ -101,6 +101,12 @@ import numpy as np  # noqa: E402
 DEFAULT_L: tuple[int, ...] = (100, 200, 300, 500, 700, 1000)
 DEFAULT_SEQ_LEN_FACTORS: tuple[float, ...] = (1.42, 3.0)
 DEFAULT_BATCH_SIZES: tuple[int, ...] = (4, 8, 32, 64, 128, 256, 512)
+#: On a CPU there is no device limit to bisect for: every rung of this ladder
+#: runs, and the factor is the slope of peak RSS over the batch size.
+DEFAULT_CPU_BATCH_SIZES: tuple[int, ...] = (8, 32, 64)
+#: The CPU grid stops at model length 700, beyond what learnMSA aligns on a
+#: CPU in practice; the probes there take minutes each.
+DEFAULT_CPU_L: tuple[int, ...] = (100, 300, 500, 700)
 #: What a probe computes. ``train`` holds gradients; the rest are the pHMM
 #: call modes that inference runs in. MEA is absent on purpose: it computes
 #: posteriors and then decodes them, so it borrows the posterior factor
@@ -113,6 +119,11 @@ DEFAULT_STEPS: int = 3
 # Successful probes finish in seconds; anything near this is an allocator
 # thrashing on a workload that does not fit.
 DEFAULT_PROBE_TIMEOUT: float = 300.0
+DEFAULT_CPU_PROBE_TIMEOUT: float = 1800.0
+#: The budget the CPU fit reports batch sizes for; mirrors learnMSA's
+#: default --cpu_memory (learnMSA.run.util.DEFAULT_CPU_MEMORY_GB), which is
+#: also the budget a CPU probe's resulting batch size is computed for.
+DEFAULT_CPU_MEMORY_GB: float = 8.0
 PROBE_SEED: int = 0
 MIN_PROBE_SEQUENCES: int = 64
 
@@ -148,15 +159,16 @@ def factor_key(features: str, workload: str) -> str:
     return f"{prefix}_{workload}" if prefix else workload
 
 
-def default_shapes() -> list[tuple[int, int]]:
+def default_shapes(device: str = "gpu") -> list[tuple[int, int]]:
     """Every model length at every sequence length factor.
 
     1.42 is the ratio a real family produces; 3.0 covers families whose padded
     length is set by long outlier sequences.
     """
+    model_lens = DEFAULT_CPU_L if device == "cpu" else DEFAULT_L
     return [
         (model_len, round(model_len * factor))
-        for model_len in DEFAULT_L
+        for model_len in model_lens
         for factor in DEFAULT_SEQ_LEN_FACTORS
     ]
 
@@ -175,6 +187,7 @@ class ProbeSpec:
     compile_mode: str
     use_triton: bool
     features: str = "aa"
+    device: str = "gpu"
 
     @property
     def phase(self) -> str:
@@ -229,6 +242,11 @@ class CalibrationReport:
     command: list[str] = field(default_factory=list)
     results: list[dict[str, Any]] = field(default_factory=list)
     factors: dict[str, float] = field(default_factory=dict)
+    #: CPU only: the largest batch-independent footprint over the fitted
+    #: groups, the value for training_util.CPU_FIXED_OVERHEAD_BYTES.
+    overhead_bytes: float = 0.0
+    #: CPU only: the per-group linear fits behind ``factors``.
+    fits: list[dict[str, Any]] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -311,6 +329,7 @@ def plan_probes(args: argparse.Namespace) -> list[list[ProbeSpec]]:
                 compile_mode=args.compile,
                 use_triton=args.use_triton,
                 features=features,
+                device=args.device,
             )
             for batch_size in sorted(args.batch_sizes)
         ]
@@ -347,6 +366,8 @@ def run_probe(
         ]
         env = dict(os.environ)
         env["LEARNMSA_BACKEND"] = spec.backend
+        if spec.device == "cpu":
+            env["CUDA_VISIBLE_DEVICES"] = "-1"
         try:
             proc = subprocess.run(
                 cmd, env=env, capture_output=True, text=True, check=False,
@@ -374,8 +395,55 @@ def run_probe(
     )
 
 
+class ProbeCheckpoint:
+    """Finished probes, appended to a JSON-lines file as they complete.
+
+    A calibration takes hours on a CPU. With a checkpoint, a run that dies
+    loses at most the probe in flight: rerunning the same command skips every
+    probe whose spec is already in the file.
+    """
+
+    def __init__(self, path: Path | None):
+        self.path = path
+        self._done: dict[str, ProbeResult] = {}
+        if path is None or not path.is_file():
+            return
+        for line in path.read_text().splitlines():
+            if not line.strip():
+                continue
+            payload = json.loads(line)
+            spec = ProbeSpec(**payload.pop("spec"))
+            self._done[self._key(spec)] = ProbeResult(spec=spec, **payload)
+        print(f"resuming: {len(self._done)} probes from {path}", flush=True)
+
+    @staticmethod
+    def _key(spec: ProbeSpec) -> str:
+        return json.dumps(asdict(spec), sort_keys=True)
+
+    def run(
+        self, spec: ProbeSpec, timeout: float, verbose: bool = False
+    ) -> ProbeResult:
+        """The probe's result, from the file if it already ran."""
+        done = self._done.get(self._key(spec))
+        if done is not None:
+            print(f"cached  {spec.key()}", flush=True)
+            return done
+        print(f"probing {spec.key()} ...", flush=True)
+        result = run_probe(spec, timeout, verbose=verbose)
+        self._done[self._key(spec)] = result
+        if self.path is not None:
+            payload = {k: v for k, v in asdict(result).items() if k != "spec"}
+            payload["spec"] = asdict(spec)
+            with self.path.open("a") as f:
+                f.write(json.dumps(payload) + "\n")
+        return result
+
+
 def search_group(
-    ladder: Sequence[ProbeSpec], timeout: float, verbose: bool = False
+    ladder: Sequence[ProbeSpec],
+    timeout: float,
+    verbose: bool = False,
+    checkpoint: ProbeCheckpoint | None = None,
 ) -> list[ProbeResult]:
     """Probe one group for the largest batch size that runs.
 
@@ -390,23 +458,91 @@ def search_group(
         ladder: The group's probes, ascending by batch size.
         timeout: Seconds before a probe counts as a device limit.
         verbose: Echo the output of failing probes.
+        checkpoint: Where finished probes are recorded and looked up.
 
     Returns:
         The probes that were actually run, in the order they were run.
     """
+    checkpoint = checkpoint or ProbeCheckpoint(None)
     results: list[ProbeResult] = []
     lo, hi = 0, len(ladder) - 1
     while lo <= hi:
         mid = (lo + hi) // 2
         spec = ladder[mid]
-        print(f"probing {spec.key()} ...", flush=True)
-        result = run_probe(spec, timeout, verbose=verbose)
+        result = checkpoint.run(spec, timeout, verbose=verbose)
         results.append(result)
         if result.status == "ok":
             lo = mid + 1
         else:
             hi = mid - 1
     return results
+
+
+def run_ladder(
+    ladder: Sequence[ProbeSpec],
+    timeout: float,
+    verbose: bool = False,
+    checkpoint: ProbeCheckpoint | None = None,
+) -> list[ProbeResult]:
+    """Probe every rung of one group, ascending, for the CPU fit.
+
+    A CPU has no device limit to bisect for, so the factor comes from the
+    slope of peak RSS over the batch size instead (see :func:`fit_cpu_group`),
+    which needs every rung. A failing rung ends the ladder: the larger ones
+    would fail as well.
+    """
+    checkpoint = checkpoint or ProbeCheckpoint(None)
+    results: list[ProbeResult] = []
+    for spec in ladder:
+        result = checkpoint.run(spec, timeout, verbose=verbose)
+        results.append(result)
+        if result.status != "ok":
+            break
+    return results
+
+
+def fit_cpu_group(results: Sequence[ProbeResult]) -> dict[str, Any] | None:
+    """Fit ``peak = overhead + slope * B`` over the probes of one group.
+
+    The slope is the cost of one more sequence, which is what the batch size
+    formula divides the budget by, so the factor follows from it alone. The
+    intercept is the batch-independent footprint: interpreter, framework,
+    model and data, which a GPU keeps in host memory and a CPU run does not.
+
+    Args:
+        results: The probes of one ``(features, shape, workload)`` group.
+
+    Returns:
+        The fit, or None if fewer than two probes of the group ran.
+    """
+    ok = [r for r in results if r.status == "ok"]
+    if len({r.effective_batch_size for r in ok}) < 2:
+        return None
+    spec = ok[0].spec
+    batch = np.array([r.effective_batch_size for r in ok], dtype=float)
+    peak = np.array([r.peak_bytes for r in ok], dtype=float)
+    slope, intercept = np.polyfit(batch, peak, 1)
+    units = work_units(spec.num_model, spec.model_len, spec.seq_len)
+    return {
+        "features": spec.features,
+        "workload": spec.workload,
+        "label": spec.label,
+        "batch_sizes": batch.astype(int).tolist(),
+        "peak_bytes": peak.astype(int).tolist(),
+        "bytes_per_sequence": float(slope),
+        "overhead_bytes": float(intercept),
+        "impl_factor": float(slope / units / 4),
+    }
+
+
+def fit_cpu_results(results: Sequence[ProbeResult]) -> list[dict[str, Any]]:
+    """One :func:`fit_cpu_group` per group that has enough probes."""
+    groups: dict[tuple[str, str, str], list[ProbeResult]] = {}
+    for r in results:
+        key = (r.spec.features, r.spec.label, r.spec.workload)
+        groups.setdefault(key, []).append(r)
+    fits = [fit_cpu_group(group) for group in groups.values()]
+    return [f for f in fits if f is not None]
 
 
 def _looks_like_oom(output: str) -> bool:
@@ -548,6 +684,36 @@ def build_report(
             for r in results
         ],
     )
+    if args.device == "cpu":
+        report.device_name = _cpu_name()
+        report.fits = fit_cpu_results(results)
+        report.overhead_bytes = max(
+            (f["overhead_bytes"] for f in report.fits), default=0.0
+        )
+        _mark_cpu_cap_bound(
+            report.fits, args.cpu_memory * 1e9, report.overhead_bytes,
+            args.num_model,
+        )
+        for features in args.features:
+            inference = []
+            for workload in args.workloads:
+                group = [
+                    f for f in report.fits
+                    if f["features"] == features and f["workload"] == workload
+                ]
+                # As on a GPU, only shapes whose batch size the budget limits
+                # speak; if none does, every shape is a fair upper bound.
+                informative = [f for f in group if not f["cap_bound"]]
+                factors = [f["impl_factor"] for f in informative or group]
+                if not factors:
+                    continue
+                report.factors[factor_key(features, workload)] = max(factors)
+                if workload != "train":
+                    inference.append(max(factors))
+            if inference:
+                report.factors[factor_key(features, "inference")] = \
+                    max(inference)
+        return report
     for features in args.features:
         for workload in args.workloads:
             factor = derive_factor(results, workload, features)
@@ -557,6 +723,43 @@ def build_report(
         if aggregate is not None:
             report.factors[factor_key(features, "inference")] = aggregate
     return report
+
+
+def _mark_cpu_cap_bound(
+    fits: list[dict[str, Any]],
+    cpu_memory_bytes: float,
+    overhead_bytes: float,
+    num_model: int,
+    safety_margin: float = 0.8,
+) -> None:
+    """Flag the fits whose batch size a cap, not the budget, would set.
+
+    Mirrors the CPU branch of ``get_adaptive_batch_size`` with the measured
+    overhead. A shape that small would run at its cap whatever its factor, so
+    its (noisy, small-difference) slope must not set the shipped factor.
+    """
+    for f in fits:
+        model_len, seq_len = (
+            int(v) for v in f["label"].split("/L", 1)[1].split("xS")
+        )
+        units = work_units(num_model, model_len, seq_len)
+        budget = safety_margin * max(cpu_memory_bytes - overhead_bytes, 0.0)
+        batch = int(budget // (units * f["impl_factor"] * 4))
+        phase = "train" if f["workload"] == "train" else "inference"
+        cap = batch_size_cap(seq_len, phase)
+        f["resulting_batch_size"] = max(1, min(batch, cap))
+        f["cap_bound"] = batch >= cap
+
+
+def _cpu_name() -> str:
+    """The CPU model, from /proc/cpuinfo where there is one."""
+    try:
+        for line in Path("/proc/cpuinfo").read_text().splitlines():
+            if line.startswith("model name"):
+                return line.split(":", 1)[1].strip()
+    except OSError:
+        pass
+    return "unknown"
 
 
 def _learnmsa_version() -> str:
@@ -683,10 +886,15 @@ def probe_main(spec: ProbeSpec, result_path: Path) -> None:
     from learnMSA.model.model import make_learnmsa_model
     from learnMSA.run.util import setup_devices
 
-    setup_devices("default", verbose=False, one_dnn_opts=False)
-    if backend.num_gpus() == 0:
+    on_cpu = spec.device == "cpu"
+    setup_devices(
+        "-1" if on_cpu else "default", verbose=False, one_dnn_opts=False
+    )
+    if on_cpu and backend.num_gpus() > 0:
+        raise RuntimeError("A GPU is visible to a CPU probe.")
+    if not on_cpu and backend.num_gpus() == 0:
         raise RuntimeError(
-            "No GPU visible. The calibration is only meaningful on a GPU."
+            "No GPU visible. Pass --device cpu to calibrate the CPU factors."
         )
 
     config = make_probe_config(spec)
@@ -697,8 +905,11 @@ def probe_main(spec: ProbeSpec, result_path: Path) -> None:
     model.build(((spec.batch_size,),))
     model.compile(total_steps=spec.steps)
 
-    baseline_bytes = backend.peak_memory_bytes()
-    backend.reset_peak_memory()
+    if on_cpu:
+        baseline_bytes = _current_rss_bytes()
+    else:
+        baseline_bytes = backend.peak_memory_bytes()
+        backend.reset_peak_memory()
     start = time.perf_counter()
 
     num_seq = datasets[0].num_seq
@@ -734,10 +945,18 @@ def probe_main(spec: ProbeSpec, result_path: Path) -> None:
         effective_batch_size = spec.batch_size
 
     seconds = time.perf_counter() - start
-    peak_bytes = backend.peak_memory_bytes()
+    if on_cpu:
+        # The whole process, which is what a memory limit sees. The factor of
+        # a single probe excludes what was resident before the work started;
+        # the fit over a group (fit_cpu_group) is what the CPU factors use.
+        peak_bytes = _peak_rss_bytes()
+        work_bytes = max(peak_bytes - baseline_bytes, 0)
+    else:
+        peak_bytes = backend.peak_memory_bytes()
+        work_bytes = peak_bytes
 
     ratio, impl_factor = impl_factor_from_peak(
-        peak_bytes,
+        work_bytes,
         effective_batch_size,
         spec.num_model,
         spec.model_len,
@@ -760,6 +979,19 @@ def probe_main(spec: ProbeSpec, result_path: Path) -> None:
         "message": "",
     }
     result_path.write_text(json.dumps(result))
+
+
+def _current_rss_bytes() -> int:
+    """The resident set size of this process right now."""
+    with open("/proc/self/statm") as f:
+        resident_pages = int(f.read().split()[1])
+    return resident_pages * os.sysconf("SC_PAGE_SIZE")
+
+
+def _peak_rss_bytes() -> int:
+    """The peak resident set size of this process (Linux reports KiB)."""
+    import resource
+    return int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss) * 1024
 
 
 def _set_inference_mode(model: Any, workload: str) -> None:
@@ -811,6 +1043,13 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Backend to calibrate.",
     )
     parser.add_argument(
+        "--device", choices=["gpu", "cpu"], default="gpu",
+        help="Calibrate IMPL_FACTORS on a GPU (peak device memory, bisected "
+             "per group) or CPU_IMPL_FACTORS without one (peak RSS, every "
+             "rung run and fitted linearly; also measures "
+             "CPU_FIXED_OVERHEAD_BYTES). CPU runs only the 'aa' features.",
+    )
+    parser.add_argument(
         "--compile", choices=["auto", "on", "off", "jit"], default="off",
         help="Value of advanced.compile used for the probes.",
     )
@@ -823,8 +1062,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Number of pHMM heads to probe with.",
     )
     parser.add_argument(
-        "--batch-sizes", type=_int_list, default=list(DEFAULT_BATCH_SIZES),
-        help="Comma-separated batch size ladder, ascending.",
+        "--batch-sizes", type=_int_list, default=None,
+        help="Comma-separated batch size ladder, ascending. Default: "
+             f"{','.join(map(str, DEFAULT_BATCH_SIZES))} on a GPU, "
+             f"{','.join(map(str, DEFAULT_CPU_BATCH_SIZES))} on a CPU.",
     )
     parser.add_argument(
         "--workloads", type=_workload_list, default=list(DEFAULT_WORKLOADS),
@@ -844,12 +1085,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Number of batches per probe.",
     )
     parser.add_argument(
-        "--probe-timeout", type=float, default=DEFAULT_PROBE_TIMEOUT,
+        "--probe-timeout", type=float, default=None,
         help="Seconds before a probe is killed and counted as a device limit. "
-             "Guards against allocators that thrash instead of raising.",
+             "Guards against allocators that thrash instead of raising. "
+             f"Default: {DEFAULT_PROBE_TIMEOUT:.0f} on a GPU, "
+             f"{DEFAULT_CPU_PROBE_TIMEOUT:.0f} on a CPU.",
     )
     parser.add_argument(
-        "--shapes", type=_shape_list, default=default_shapes(),
+        "--shapes", type=_shape_list, default=None,
         help="Comma-separated L:S pairs that override the default grid, e.g. "
              "'330:465,360:505'.",
     )
@@ -858,13 +1101,42 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Path of the JSON report.",
     )
     parser.add_argument(
+        "--cpu-memory", type=float, default=DEFAULT_CPU_MEMORY_GB,
+        help="CPU only: the learnMSA --cpu_memory budget in GB against which "
+             "a shape counts as cap-bound. Default: %(default)s.",
+    )
+    parser.add_argument(
+        "--checkpoint", default=None,
+        help="JSON-lines file each finished probe is appended to; probes "
+             "already in it are skipped, so rerunning an interrupted "
+             "calibration resumes it. Default: '<output>.probes.jsonl' when "
+             "-o is given, otherwise none.",
+    )
+    parser.add_argument(
         "-v", "--verbose", action="store_true",
         help="Echo the output of failing probes.",
     )
     # Internal: the child process entry point.
     parser.add_argument("--_probe", default="", help=argparse.SUPPRESS)
     parser.add_argument("--_result", default="", help=argparse.SUPPRESS)
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    on_cpu = args.device == "cpu"
+    if args.batch_sizes is None:
+        args.batch_sizes = list(
+            DEFAULT_CPU_BATCH_SIZES if on_cpu else DEFAULT_BATCH_SIZES
+        )
+    if args.probe_timeout is None:
+        args.probe_timeout = (
+            DEFAULT_CPU_PROBE_TIMEOUT if on_cpu else DEFAULT_PROBE_TIMEOUT
+        )
+    if args.shapes is None:
+        args.shapes = default_shapes(args.device)
+    if on_cpu and args.features != ["aa"]:
+        parser.error(
+            "--device cpu calibrates the amino acid factors only "
+            "(--features aa)."
+        )
+    return args
 
 
 def _int_list(value: str) -> list[int]:
@@ -920,25 +1192,45 @@ def main(argv: Sequence[str] | None = None) -> int:
     # Keep the parent out of the other framework: it only reports versions,
     # but auto-detection would import whichever framework it finds first.
     os.environ["LEARNMSA_BACKEND"] = args.backend
+    if args.device == "cpu":
+        # The report describes the host, not a GPU the probes never use.
+        os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
 
     groups = plan_probes(args)
+    on_cpu = args.device == "cpu"
+    probes_per_group = len(args.batch_sizes) if on_cpu \
+        else math.ceil(math.log2(len(args.batch_sizes) + 1))
     print(
-        f"{len(groups)} groups, at most "
-        f"{math.ceil(math.log2(len(args.batch_sizes) + 1))} probes each",
+        f"{len(groups)} groups, at most {probes_per_group} probes each",
         flush=True,
     )
 
+    checkpoint_path = args.checkpoint or (
+        f"{args.output}.probes.jsonl" if args.output else None
+    )
+    if checkpoint_path:
+        Path(checkpoint_path).parent.mkdir(parents=True, exist_ok=True)
+    checkpoint = ProbeCheckpoint(
+        Path(checkpoint_path) if checkpoint_path else None
+    )
+
+    run_group = run_ladder if on_cpu else search_group
     results: list[ProbeResult] = []
     for ladder in groups:
-        results.extend(
-            search_group(ladder, args.probe_timeout, verbose=args.verbose)
-        )
+        results.extend(run_group(
+            ladder, args.probe_timeout, verbose=args.verbose,
+            checkpoint=checkpoint,
+        ))
 
     print()
     print_table(results)
     print()
 
     report = build_report(args, results)
+    if on_cpu:
+        _print_cpu_summary(args, report)
+        _write_report(args, report)
+        return 0
     for features in args.features:
         for workload in [*args.workloads, "inference"]:
             key = factor_key(features, workload)
@@ -974,12 +1266,50 @@ def main(argv: Sequence[str] | None = None) -> int:
             "sequences or raise --num-model."
         )
 
+    _write_report(args, report)
+    return 0
+
+
+def _write_report(
+    args: argparse.Namespace, report: CalibrationReport
+) -> None:
     if args.output:
         Path(args.output).parent.mkdir(parents=True, exist_ok=True)
         Path(args.output).write_text(json.dumps(asdict(report), indent=2))
         print(f"\nreport written to {args.output}")
 
-    return 0
+
+def _print_cpu_summary(
+    args: argparse.Namespace, report: CalibrationReport
+) -> None:
+    """The per-group fits and the values to paste into training_util."""
+    print(
+        f"{'features':<10}{'workload':<11}{'shape':<18}{'MiB/seq':>9}"
+        f"{'overhead MiB':>14}{'factor':>9}{'B_fit':>7}  status"
+    )
+    for f in report.fits:
+        print(
+            f"{f['features']:<10}{f['workload']:<11}"
+            f"{f['label'].split('/', 1)[1]:<18}"
+            f"{f['bytes_per_sequence'] / 1024 ** 2:>9.2f}"
+            f"{f['overhead_bytes'] / 1024 ** 2:>14.0f}"
+            f"{f['impl_factor']:>9.3f}{f['resulting_batch_size']:>7}  "
+            f"{'cap-bound' if f['cap_bound'] else 'ok'}"
+        )
+    print(
+        f"\nB_fit and cap-bound assume --cpu-memory {args.cpu_memory:g} GB "
+        "and the overhead below."
+    )
+    print()
+    for key, value in report.factors.items():
+        print(
+            f"recommended CPU_IMPL_FACTORS['{args.backend}']['{key}']: "
+            f"{value:.3f}"
+        )
+    print(
+        "recommended CPU_FIXED_OVERHEAD_BYTES: "
+        f"{report.overhead_bytes / 1024 ** 3:.2f} GiB"
+    )
 
 
 if __name__ == "__main__":
