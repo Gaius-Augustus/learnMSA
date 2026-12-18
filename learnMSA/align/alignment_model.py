@@ -4,8 +4,10 @@ import shutil
 import tempfile
 import time
 import warnings
+from collections.abc import Callable
 from enum import Enum
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -1396,17 +1398,18 @@ class AlignmentModel():
         is_viterbi = decoding_mode == AlignmentModel.DecodingMode.VITERBI
         if is_viterbi:
             # Full posteriors come from a second pass, see below
-            self.model.viterbi_mode(
-                "decoded" if posterior == "decoded" else None
-            )
+            def set_mode() -> None:
+                self.model.viterbi_mode(
+                    "decoded" if posterior == "decoded" else None
+                )
         elif decoding_mode == AlignmentModel.DecodingMode.MEA:
-            self.model.mea_mode(posterior)  # type: ignore[arg-type]
+            def set_mode() -> None:
+                self.model.mea_mode(posterior)  # type: ignore[arg-type]
         else:
             raise ValueError(f"Unsupported decoding mode: {decoding_mode}")
 
-        outputs = self.model.predict(
-            self.data, indices=self.indices, models=models,
-            ragged_output=True
+        outputs = self._predict_by_struct_source(
+            self.indices, models, set_mode
         ) # (B, T, H)
 
         # Decoding modes with posteriors return ((states, posteriors), idx)
@@ -1444,14 +1447,10 @@ class AlignmentModel():
                 # and a model where multi-hits are forbidden
                 self.model.phmm_layer.enable_multi_hits(False)
                 # plain decoding without posteriors
-                if is_viterbi:
-                    self.model.viterbi_mode()
-                else:
-                    self.model.mea_mode()
-    
-                outputs_single = self.model.predict(
-                    self.data, indices=multi_hit_rows, models=models,
-                    ragged_output=True
+                outputs_single = self._predict_by_struct_source(
+                    multi_hit_rows, models,
+                    self.model.viterbi_mode if is_viterbi
+                    else self.model.mea_mode,
                 ) # (B, T, H)
                 meta_data_single = self._stack_ragged_outputs(
                     outputs_single, models
@@ -1519,13 +1518,84 @@ class AlignmentModel():
         if posterior == "full" and is_viterbi:
             # Viterbi has no fused full-posterior mode: second pass under
             # the same (decoding) emitter temperature
-            self.model.posterior_mode(decoding_temperature=True)
-            posteriors = self._ragged_to_flat(self.model.predict(
-                self.data, indices=self.indices, models=models,
-                ragged_output=True
+            posteriors = self._ragged_to_flat(self._predict_by_struct_source(
+                self.indices, models,
+                lambda: self.model.posterior_mode(decoding_temperature=True),
             ))
 
         return posteriors
+
+    def _predict_by_struct_source(
+        self,
+        indices: np.ndarray,
+        models: list[int],
+        set_mode: Callable[[], None],
+    ) -> list[tuple[Any, np.ndarray]]:
+        """ ``model.predict`` with ragged output for the sequences at
+            ``indices``, in the decoding mode that ``set_mode`` sets. Each
+            sequence is decoded at the structural emitter temperature of
+            the source of its structural tokens, computed from a structure
+            or predicted (``structure.emitter_temperature``): one pass per
+            temperature.
+
+        Returns:
+            ``(predictions, idx)`` pairs as ``model.predict`` returns them,
+            with ``idx`` the positions in ``indices``.
+        """
+        layer = self.model.phmm_layer
+        emitters = [
+            e for e in (layer.struct_emitter, layer.joint_emitter)
+            if e is not None
+        ]
+        outputs = []
+        for temperature, positions in self._struct_temperature_groups(
+            indices
+        ):
+            set_mode()
+            # The mode sets the default temperature; each group sets its own
+            saved = [e.temperature for e in emitters]
+            if temperature is not None:
+                for emitter in emitters:
+                    emitter.temperature = temperature
+            try:
+                for pred, idx in self.model.predict(
+                    self.data, indices=indices[positions], models=models,
+                    ragged_output=True,
+                ):
+                    outputs.append((pred, positions[idx]))
+            finally:
+                for emitter, t in zip(emitters, saved):
+                    emitter.temperature = t
+        return outputs
+
+    def _struct_temperature_groups(
+        self, indices: np.ndarray
+    ) -> list[tuple[float | None, np.ndarray]]:
+        """ The positions in ``indices`` of the sequences to decode at each
+            structural emitter temperature: one group per source of
+            structural tokens present, a single group if all sequences
+            share one temperature. Temperature None (the default the
+            decoding mode sets) if the sources are unknown.
+        """
+        positions = np.arange(len(indices))
+        st = self.model.context.config.structure
+        if not st.use_structure or len(self.data) < 2:
+            return [(None, positions)]
+        predicted = self.data[1].struct_predicted
+        if predicted is None:
+            return [(None, positions)]
+        predicted = predicted[indices]
+        t_structure, t_predicted = st.emitter_temperature
+        if t_structure == t_predicted or predicted.all() \
+                or not predicted.any():
+            # Set even then: the mode's default goes by the input format,
+            # e.g. logits for a mix of computed and predicted tokens
+            temperature = t_predicted if predicted.all() else t_structure
+            return [(temperature, positions)]
+        return [
+            (t_structure, np.flatnonzero(~predicted)),
+            (t_predicted, np.flatnonzero(predicted)),
+        ]
 
     def _row_residue_offsets(self) -> np.ndarray:
         """ Offsets of each row's residues when the sequences in

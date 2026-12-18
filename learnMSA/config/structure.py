@@ -51,9 +51,12 @@ class StructureConfig(BaseModel):
     """Whether to use the prior distribution for initializing the structural
     emission parameters."""
 
-    emitter_temperature: float = 1.0
-    """Temperature applied as an exponent (1/temperature) to the structural
-    emission scores."""
+    emitter_temperature: tuple[float, float] = (3.0, 1.0)
+    """Temperatures ``(T, T_pred)`` applied as an exponent
+    (1/T) to the structural emission probabilities when an alignment is
+    decoded. `T_pred` is used when the structural letters are predicted (such as
+    ProstT5 3Di logits). T is used when the structural alphabet is derived
+    from a structure."""
 
     reset_after_surgery: bool = False
     """Whether to reset the structural information emission parameters after
@@ -136,6 +139,22 @@ class StructureConfig(BaseModel):
     def validate_joint_row_concentration(cls, v: float) -> float:
         if v < 0:
             raise ValueError("joint_row_concentration must be non-negative.")
+        return v
+
+    @field_validator("emitter_temperature", mode="before")
+    def validate_emitter_temperature(cls, v):
+        if isinstance(v, (int, float)):
+            v = (v, v)
+        v = tuple(float(t) for t in v)
+        if len(v) == 1:
+            v = (v[0], v[0])
+        if len(v) != 2:
+            raise ValueError(
+                "emitter_temperature takes one value or two values "
+                "(T, T_pred)."
+            )
+        if any(t <= 0 for t in v):
+            raise ValueError("emitter_temperature must be positive.")
         return v
 
     @field_validator("input_temperature")

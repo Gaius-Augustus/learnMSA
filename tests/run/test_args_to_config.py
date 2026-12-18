@@ -305,6 +305,27 @@ class TestArgsToConfig:
             with pytest.raises(SystemExit):
                 parser.parse_args(base + removed)
 
+    def test_args_to_config_struct_emitter_temperature(self):
+        """One decoding temperature for all structural tokens, or one for
+        tokens computed from structures and one for predicted tokens."""
+        parser = parse_args("test_version")
+        base = ["-i", "input.fasta", "-o", "output.a2m", "--struct", "pdb"]
+        config = args_to_config(parser.parse_args(base))
+        assert config.structure.emitter_temperature == (3.0, 1.0)
+
+        config = args_to_config(parser.parse_args(
+            base + ["--struct_emitter_temperature", "2"]))
+        assert config.structure.emitter_temperature == (2.0, 2.0)
+
+        config = args_to_config(parser.parse_args(
+            base + ["--struct_emitter_temperature", "4", "0.5"]))
+        assert config.structure.emitter_temperature == (4.0, 0.5)
+
+        for bad in (["1", "2", "3"], ["0"], ["2", "-1"]):
+            with pytest.raises(SystemExit):
+                parser.parse_args(
+                    base + ["--struct_emitter_temperature", *bad])
+
     def test_args_to_config_default_save_emb_uses_workdir(self):
         """Test default save_emb path construction from work_dir and input_file."""
         parser = parse_args("test_version")

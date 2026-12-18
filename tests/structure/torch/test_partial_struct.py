@@ -167,3 +167,83 @@ def test_3di_letters_of_another_length_are_rejected(tmp_path) -> None:
     config.input_output.struct_file = tmp_path / "s.fasta"
     with pytest.raises(ValueError, match="differ in length"):
         load_struct_data(config, SequenceDataset(sequences=SEQS))
+
+
+def _struct_predicted(tmp_path, struct_fasta: str | None,
+                      cluster_id: float = 1.0) -> np.ndarray:
+    """``struct_predicted`` of SEQS with the structural tokens
+    ``struct_fasta`` (None: all predicted)."""
+    config = Configuration()
+    if struct_fasta is None:
+        config.structure.predict_3di = True
+    else:
+        (tmp_path / "s.fasta").write_text(struct_fasta)
+        config.input_output.struct_file = tmp_path / "s.fasta"
+    config.input_output.work_dir = str(tmp_path / "work")
+    config.input_output.verbose = False
+    config.structure.use_structure = True
+    config.language_model.plm_cluster_id = cluster_id
+    data = SequenceDataset(sequences=SEQS)
+    reuse = util.find_plm_representatives(config, data) \
+        if struct_fasta is None else None
+    struct = load_struct_data(config, data, reuse=reuse)
+    assert struct.struct_predicted is not None
+    return struct.struct_predicted
+
+
+@pytest.mark.parametrize("cluster_id", [1.0, 0.6])
+@pytest.mark.parametrize("struct_fasta, expected", [
+    # Every sequence has a structure
+    (">s1\nDPQRSD\n>s2\nDVLP\n>s3\nDPQRSD\n>s4\nAAAA\n",
+     [False, False, False, False]),
+    # s3 copies the tokens of s1, which has a structure
+    (">s1\nDPQRSD\n>s2\nDVLP\n", [False, False, False, True]),
+    # s1, the representative, copies the tokens of its member s3
+    (">s3\nDPQRSD\n", [False, True, False, True]),
+    # s3 copies the tokens of s1, which are predicted
+    (">s2\nDVLP\n", [True, False, True, True]),
+    # All tokens predicted
+    (None, [True, True, True, True]),
+])
+def test_struct_predicted_follows_the_token_source(
+        tmp_path, cluster_id, struct_fasta, expected) -> None:
+    np.testing.assert_array_equal(
+        _struct_predicted(tmp_path, struct_fasta, cluster_id), expected)
+
+
+def test_struct_predicted_of_a_logits_file(tmp_path) -> None:
+    """Logits files hold predicted tokens, also when they cover only some
+    of the sequences."""
+    logits = np.zeros((4, 20), dtype=np.float16)
+    path = EmbeddingDataset(
+        embedding_cache=EmbeddingCache(np.array([4]), 20, cache=logits),
+        seq_ids=["s2"],
+    ).write(tmp_path / "z.npz", metadata={"alphabet": ALPHABET, "kind": KIND})
+    config = Configuration()
+    config.input_output.struct_file = path
+    config.input_output.work_dir = str(tmp_path / "work")
+    config.input_output.verbose = False
+    config.structure.use_structure = True
+    struct = load_struct_data(config, SequenceDataset(sequences=SEQS))
+    np.testing.assert_array_equal(struct.struct_predicted, [True] * 4)
+
+
+def test_struct_predicted_is_filtered_with_the_sequences(tmp_path) -> None:
+    (tmp_path / "s.fasta").write_text(">s2\nDVLP\n>s4\nAAAA\n")
+    config = Configuration()
+    config.input_output.struct_file = tmp_path / "s.fasta"
+    config.input_output.work_dir = str(tmp_path / "work")
+    config.input_output.verbose = False
+    config.structure.use_structure = True
+    data = SequenceDataset(sequences=SEQS)
+    struct = load_struct_data(config, data)
+    redundancy = data.filter_duplicates()
+    struct.filter_duplicates(redundancy)
+    # s3, a copy of s1, is hidden
+    assert struct.seq_ids == ["s1", "s2", "s4"]
+    np.testing.assert_array_equal(struct.struct_predicted,
+                                  [True, False, False])
+    np.testing.assert_array_equal(struct.unfiltered().struct_predicted,
+                                  [True, False, True, False])
+    np.testing.assert_array_equal(struct.subset(np.array([2])).struct_predicted,
+                                  [False])

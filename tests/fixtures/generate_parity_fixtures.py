@@ -40,6 +40,11 @@ SEQUENCE_LENGTH = 9
 
 SEED = 20240804
 
+#: Decoding temperature of the structural emissions, pinned so that the
+#: recorded Viterbi paths do not move with the default. The fixture was
+#: recorded at 8.
+STRUCT_EMITTER_TEMPERATURE = 8.0
+
 
 def make_configs(scenario: str):
     """Build the (config, struct_config) pair for a scenario."""
@@ -60,6 +65,8 @@ def make_configs(scenario: str):
         struct_config.joint_row_prior = "per_conditional"
     elif scenario != "aa":
         raise ValueError(f"Unknown scenario {scenario!r}")
+    if struct_config is not None:
+        struct_config.emitter_temperature = (STRUCT_EMITTER_TEMPERATURE,) * 2
     return config, prior_config, struct_config
 
 

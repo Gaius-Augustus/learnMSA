@@ -158,7 +158,9 @@ def test_decoding_temperature_comes_from_the_current_run(
     model.build()
     path = tmp_path / "model"
     save_model(model, path)
-    trained_temperature = config.structure.emitter_temperature
+    # Letters are computed from structures, logits are predicted
+    source = 1 if input_format == "logits" else 0
+    trained_temperature = config.structure.emitter_temperature[source]
 
     # Without a run config, the checkpoint's own temperature stands.
     kept = load_model(path)
@@ -166,11 +168,11 @@ def test_decoding_temperature_comes_from_the_current_run(
     assert kept.phmm_layer.struct_emitter.temperature == trained_temperature
 
     run_config = config.model_copy(deep=True)
-    run_config.structure.emitter_temperature = 2.0
+    run_config.structure.emitter_temperature = (2.0, 5.0)
     loaded = load_model(path, run_config)
-    assert loaded.context.config.structure.emitter_temperature == 2.0
+    assert loaded.context.config.structure.emitter_temperature == (2.0, 5.0)
     loaded.viterbi_mode()
-    assert loaded.phmm_layer.struct_emitter.temperature == 2.0
+    assert loaded.phmm_layer.struct_emitter.temperature == (2.0, 5.0)[source]
     # Likelihoods are still computed at temperature 1.
     loaded.loglik_mode()
     assert loaded.phmm_layer.struct_emitter.temperature == 1
@@ -237,3 +239,89 @@ def test_refuses_a_foreign_checkpoint_format(
 
     with pytest.raises(ValueError, match="checkpoint format"):
         load_model(path)
+
+
+STRUCT_ALPHABET = "ACDEFGHIKLMNPQRSTVWY"
+
+
+def _struct_data(num_seq: int, predicted: list[bool]):
+    rng = np.random.default_rng(num_seq)
+    lengths = rng.integers(5, 9, size=num_seq)
+    aa = SequenceDataset(sequences=[
+        (f"s{i}", "".join(rng.choice(list("ACDEFGHIKLMNPQRSTVWY"), n)))
+        for i, n in enumerate(lengths)
+    ])
+    struct = SequenceDataset(
+        sequences=[
+            (f"s{i}", "".join(rng.choice(list(STRUCT_ALPHABET), n)))
+            for i, n in enumerate(lengths)
+        ],
+        alphabet=STRUCT_ALPHABET,
+        remap=False,
+    )
+    struct.set_struct_predicted(np.array(predicted))
+    return aa, struct
+
+
+def test_loaded_model_decodes_new_sequences_by_their_struct_source(
+    tmp_path, monkeypatch
+) -> None:
+    """A model trained on 10 sequences decodes 16 others, a mix of
+    structural tokens computed from structures and predicted ones: each at
+    the temperature of its own source,
+    taken from the new data, in one pass per temperature. The checkpoint
+    holds nothing per sequence."""
+    config = Configuration(
+        training=TrainingConfig(length_init=[4, 3]),
+        tree=TreeConfig(use_anc_probs=False),
+    )
+    config.structure.use_structure = True
+    model = TorchLearnMSAModel(LearnMSAContext(config=config, num_seq=10))
+    model.build()
+    torch.manual_seed(0)
+    with torch.no_grad():
+        model.phmm_layer.struct_emitter.kernel.normal_(std=3.0)
+    path = tmp_path / "model"
+    save_model(model, path)
+    checkpoint = torch.load(
+        str(path) + SUFFIX, map_location="cpu", weights_only=False
+    )
+    assert "struct_predicted" not in str(checkpoint)
+
+    run_config = config.model_copy(deep=True)
+    run_config.structure.emitter_temperature = (10.0, 2.0)
+    loaded = load_model(path, run_config)
+    num_passes = []
+    predict = loaded.predict
+
+    def counting_predict(*args, **kwargs):
+        num_passes[-1] += 1
+        return predict(*args, **kwargs)
+
+    monkeypatch.setattr(loaded, "predict", counting_predict)
+
+    def decode(flags: list[bool]) -> list[np.ndarray]:
+        num_passes.append(0)
+        data = _struct_data(16, flags)
+        am = AlignmentModel(data, loaded)
+        outputs = am._predict_by_struct_source(
+            am.indices, [0], loaded.viterbi_mode
+        )
+        # The decoding mode's temperature is back
+        assert loaded.phmm_layer.struct_emitter.temperature == 10.0
+        paths = [np.empty(0)] * 16
+        for states, idx in outputs:
+            for k, i in enumerate(idx):
+                paths[i] = states[k, :data[0].seq_lens[i], 0]
+        return paths
+
+    structure = decode([False] * 16)
+    from_prediction = decode([True] * 16)
+    predicted = [i % 3 == 0 for i in range(16)]
+    mixed = decode(predicted)
+    assert num_passes == [1, 1, 2]
+    assert any(not np.array_equal(a, b)
+               for a, b in zip(structure, from_prediction))
+    for i, p in enumerate(predicted):
+        np.testing.assert_array_equal(
+            mixed[i], from_prediction[i] if p else structure[i])

@@ -960,11 +960,35 @@ def parse_args(
         default=st.joint_row_concentration,
         help=argparse.SUPPRESS
     )
+
+    class TemperaturePairAction(argparse.Action):
+        def __call__(
+            self,
+            parser: argparse.ArgumentParser,
+            namespace: argparse.Namespace,
+            values: list[float],
+            option_string: str | None = None
+        ) -> None:
+            if len(values) not in (1, 2):
+                parser.error(
+                    f"{option_string} takes 1 or 2 values: T for "
+                    "structural tokens computed from structures, T_pred "
+                    "for predicted ones"
+                )
+            if any(t <= 0 for t in values):
+                parser.error(f"{option_string} must be positive")
+            setattr(namespace, self.dest, [values[0], values[-1]])
+
     parser.add_argument(
         "--struct_emitter_temperature",
         dest="struct_emitter_temperature",
         type=float,
-        default=st.emitter_temperature,
+        nargs="+",
+        action=TemperaturePairAction,
+        metavar="T",
+        default=list(st.emitter_temperature),
+        # One value, or two: T for structural tokens computed from
+        # structures and T_pred for predicted ones. Applied at decoding only.
         help=argparse.SUPPRESS
     )
     parser.add_argument(

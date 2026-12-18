@@ -46,7 +46,27 @@ class Dataset(ABC):
     _index_attrs: tuple[str, ...] = ("seq_ids", "seq_lens")
     """Per-sequence attributes that select and filter_duplicates index."""
 
+    struct_predicted: np.ndarray | None = None
+    """Only for a structural track, set with :meth:`set_struct_predicted`.
+    Shape (num_seq,): True for sequences whose structural tokens were
+    predicted, False for tokens computed from a structure. None if
+    unknown."""
+
     _full_index_state: dict | None = None
+
+    def set_struct_predicted(self, predicted: np.ndarray) -> None:
+        """Records for every sequence of a structural track whether its
+        tokens were predicted (see :attr:`struct_predicted`). Subsets and
+        filtered views keep it in step with the sequences."""
+        predicted = np.asarray(predicted, dtype=bool)
+        if predicted.shape != (self.num_seq,):
+            raise ValueError(
+                f"struct_predicted has shape {predicted.shape}, but the "
+                f"dataset has {self.num_seq} sequences."
+            )
+        self.struct_predicted = predicted
+        if "struct_predicted" not in self._index_attrs:
+            self._index_attrs = (*self._index_attrs, "struct_predicted")
 
     def __len__(self) -> int:
         """Return the number of sequences in the dataset."""

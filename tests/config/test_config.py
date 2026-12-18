@@ -833,3 +833,31 @@ class TestInputOutputConfig:
         assert config_dict["save_model"] == "model.pkl"
         assert config_dict["convert"] is True
 
+
+
+class TestStructureConfig:
+    """Tests for the structure settings."""
+
+    def test_emitter_temperature(self):
+        from learnMSA.config.structure import StructureConfig
+
+        assert StructureConfig().emitter_temperature == (3.0, 1.0)
+        # A single value, as saved by earlier versions, sets both
+        assert StructureConfig(emitter_temperature=8.0).emitter_temperature \
+            == (8.0, 8.0)
+        assert StructureConfig(emitter_temperature=[2]).emitter_temperature \
+            == (2.0, 2.0)
+        assert StructureConfig(
+            emitter_temperature=[2, 0.5]
+        ).emitter_temperature == (2.0, 0.5)
+        for bad in ([1, 2, 3], 0, [1, -1], []):
+            with pytest.raises(ValidationError):
+                StructureConfig(emitter_temperature=bad)
+
+    def test_emitter_temperature_round_trips(self):
+        config = Configuration()
+        config.structure.emitter_temperature = (4.0, 0.5)
+        restored = Configuration.model_validate(
+            config.model_dump(mode="json")
+        )
+        assert restored.structure.emitter_temperature == (4.0, 0.5)

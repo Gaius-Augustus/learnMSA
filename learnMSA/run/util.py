@@ -555,7 +555,11 @@ def load_struct_data(
 
     A file or directory may cover only some of the sequences in ``data``.
     The 3Di of the others is then predicted with ProstT5, see
-    ``_complete_struct_logits``."""
+    ``_complete_struct_logits``.
+
+    The returned dataset records which sequences have predicted
+    structural tokens in ``struct_predicted``, which selects their decoding
+    temperature (see ``structure.emitter_temperature``)."""
     from learnMSA.structure.io import is_logits_file
 
     struct_file = config.input_output.struct_file
@@ -566,11 +570,15 @@ def load_struct_data(
     )
     if config.structure.predict_3di:
         struct_data = _predict_struct_logits(config, data, reuse)
+        predicted = True
     elif struct_file is None:
         return None
     elif is_logits_file(struct_file):
+        # Logits files hold predicted structural tokens
         struct_data = _load_struct_logits(config)
+        predicted = True
     else:
+        predicted = False
         if from_structures:
             from learnMSA.structure.foldseek import structures_to_3di
 
@@ -628,8 +636,30 @@ def load_struct_data(
             f"{struct_len} vs {length}."
         )
     if len(index) < data.num_seq:
-        return _complete_struct_logits(config, data, struct_data, reuse)
-    struct_data.adapt_order(data)
+        struct_data = _complete_struct_logits(
+            config, data, struct_data, reuse, predicted
+        )
+    else:
+        struct_data.adapt_order(data)
+        struct_data.set_struct_predicted(
+            np.full(data.num_seq, predicted, dtype=bool)
+        )
+    if config.input_output.verbose:
+        num_predicted = int(np.count_nonzero(struct_data.struct_predicted))
+        t_struct, t_pred = config.structure.emitter_temperature
+        parts = []
+        if num_predicted < data.num_seq:
+            parts.append(
+                f"T={t_struct:g} for {data.num_seq - num_predicted} "
+                "sequences with tokens computed from structures"
+            )
+        if num_predicted:
+            parts.append(
+                f"T={t_pred:g} for {num_predicted} sequences with "
+                "predicted tokens"
+            )
+        print("Structural decoding temperature: " + ", ".join(parts)
+              + ".")
     return struct_data
 
 
@@ -638,6 +668,7 @@ def _complete_struct_logits(
     data: "SequenceDataset",
     struct_data: "SequenceDataset | EmbeddingDataset",
     reuse: "RedundancyMap | None" = None,
+    struct_data_predicted: bool = False,
 ) -> "EmbeddingDataset":
     """The structural track of all sequences in ``data`` when
     ``struct_data`` covers only some of them.
@@ -647,6 +678,10 @@ def _complete_struct_logits(
     the 3Di of a sequence with a structure in its cluster at aligned
     residues, see ``share_structures``. Only the representatives of clusters
     without any structure are predicted with ProstT5.
+
+    A sequence counts as predicted (``struct_predicted``) if the tokens it
+    uses were predicted: here, or already in ``struct_data`` if
+    ``struct_data_predicted`` (a logits file).
     """
     from learnMSA.structure.io import tokens_as_logits
     from learnMSA.util import EmbeddingCache
@@ -695,11 +730,17 @@ def _complete_struct_logits(
     dataset = embed_representatives(
         data, sources, embed, _no_letter_logits(st)
     )
+    # Every sequence uses the structural tokens of its source
+    source_has_structure = has_structure[
+        sources.rep_full_index[sources.rep_index]
+    ]
+    dataset.set_struct_predicted(
+        np.ones(data.num_seq, dtype=bool) if struct_data_predicted
+        else ~source_has_structure
+    )
     if config.input_output.verbose:
         num_struct = int(has_structure.sum())
-        shared = int(np.count_nonzero(
-            has_structure[sources.rep_full_index[sources.rep_index]]
-        )) - num_struct
+        shared = int(np.count_nonzero(source_has_structure)) - num_struct
         print(
             f"{num_struct} of {data.num_seq} sequences have a structure, "
             f"{shared} more share the 3Di of a similar sequence with one. "

@@ -273,11 +273,14 @@ class PHMMLayer(Generic[T_Tensor]):
         self._set_emitter_temperature(decoding=decoding_temperature)
 
     def _set_emitter_temperature(self, decoding: bool) -> None:
-        """Sets the structural emitter temperature: the configured one for
-        decoding, 1 otherwise."""
+        """Sets the structural emitter temperature: for decoding, the
+        configured one for the input format (logits are predicted), 1
+        otherwise."""
         temperature = 1
         if decoding and self.structural_config is not None:
-            temperature = self.structural_config.emitter_temperature
+            t, t_pred = self.structural_config.emitter_temperature
+            predicted = self.structural_config.input_format == "logits"
+            temperature = t_pred if predicted else t
         for emitter in (self.struct_emitter, self.joint_emitter):
             if emitter is not None:
                 emitter.temperature = temperature
